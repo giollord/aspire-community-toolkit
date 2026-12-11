@@ -1,6 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System.ComponentModel.DataAnnotations;
 using System.Diagnostics;
 using System.Net.Sockets;
 using Aspire.Hosting.ApplicationModel;
@@ -53,15 +54,20 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
     /// </summary>
     /// <param name="model">The application model.</param>
     /// <param name="isPublishMode">Whether the application is being published, which writes Docker labels instead of Traefik's file configuration.</param>
+    /// <exception cref="InvalidOperationException">
+    /// The configuration has problems. They are all collected first, so the message lists every one of them.
+    /// </exception>
     public static void ApplyRoutes(DistributedApplicationModel model, bool isPublishMode)
     {
+        var errors = new TraefikValidationErrors();
+
         foreach (var traefik in model.Resources.OfType<TraefikResource>())
         {
             traefik.Routes.Clear();
             traefik.TransportRoutes.Clear();
         }
 
-        AddSignInRoutes(model, isPublishMode);
+        AddSignInRoutes(model, isPublishMode, errors);
 
         // Router names that differ only by case, or by '-' versus '_', are duplicates: see RouterNameComparer.
         var routerNames = new Dictionary<string, (IResource Owner, string Name)>(RouterNameComparer.Instance);
@@ -86,7 +92,7 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
             {
                 if (!annotations.Any(a => a.Traefik == middleware.Parent))
                 {
-                    throw new InvalidOperationException($"Resource '{resource.Name}' uses the Traefik middleware '{middleware.Name}' of '{middleware.Parent.Name}', but has no HTTP route through '{middleware.Parent.Name}'.");
+                    errors.Add($"Resource '{resource.Name}' uses the Traefik middleware '{middleware.Name}' of '{middleware.Parent.Name}', but has no HTTP route through '{middleware.Parent.Name}'.");
                 }
             }
 
@@ -95,7 +101,12 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
                 continue;
             }
 
-            var resourceWithEndpoints = GetRoutedResource(resource);
+            if (!errors.Add(ValidateRoutedResource(resource)))
+            {
+                continue;
+            }
+
+            var resourceWithEndpoints = (IResourceWithEndpoints)resource;
             var deploysToDockerCompose = publishesToDockerCompose && DeploysToDockerCompose(model, resource);
             var routes = new List<TraefikRoute>(annotations.Count);
 
@@ -104,20 +115,22 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
                 var annotation = annotations[i];
                 var routerName = annotation.Options.RouterName ?? (i == 0 ? resource.Name : $"{resource.Name}-{i + 1}");
 
-                ThrowIfInvalidRouterName(resource, routerName);
+                errors.Add(ValidateRouterName(resource, routerName));
 
                 if (routerNames.TryGetValue(routerName, out var existing))
                 {
-                    throw new InvalidOperationException($"The Traefik router name '{routerName}' of resource '{resource.Name}' clashes with '{existing.Name}' of '{existing.Owner.Name}'. Set {nameof(TraefikRouteOptions)}.{nameof(TraefikRouteOptions.RouterName)} to make it unique.");
+                    errors.Add($"The Traefik router name '{routerName}' of resource '{resource.Name}' clashes with '{existing.Name}' of '{existing.Owner.Name}'. Set {nameof(TraefikRouteOptions)}.{nameof(TraefikRouteOptions.RouterName)} to make it unique.");
                 }
-
-                routerNames.Add(routerName, (resource, routerName));
+                else
+                {
+                    routerNames.Add(routerName, (resource, routerName));
+                }
 
                 // An external Traefik's resolvers aren't known, but the managed one's are, in run mode too, so a typo
                 // shows up before the first deployment.
                 if (annotation.Options.CertResolver is { } certResolver && annotation.Traefik.PublishExternal is null)
                 {
-                    ValidateCertResolver(annotation.Traefik, resource, routerName, certResolver, "HTTP");
+                    errors.Add(ValidateCertResolver(annotation.Traefik, resource, routerName, certResolver, "HTTP"));
                 }
 
                 // Traefik only logs a router whose entry point is missing or listens for UDP, and the route answers 404,
@@ -125,17 +138,22 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
                 // run mode they map to the managed container's (see TraefikResource.GetRunEntryPoint).
                 if (annotation.Options.EntryPoint is { } entryPoint && (!isPublishMode || annotation.Traefik.PublishExternal is null))
                 {
-                    ValidateEntryPoint(annotation.Traefik, resource, routerName, isPublishMode ? entryPoint : annotation.Traefik.GetRunEntryPoint(entryPoint)!, "HTTP", isUdp: false);
+                    errors.Add(ValidateEntryPoint(annotation.Traefik, resource, routerName, isPublishMode ? entryPoint : annotation.Traefik.GetRunEntryPoint(entryPoint)!, "HTTP", isUdp: false));
                 }
 
-                var endpoint = ResolveEndpoint(resourceWithEndpoints, annotation.Options.EndpointName);
+                var middlewares = GetMiddlewares(resource, routerName, annotation, resourceMiddlewares, errors);
+
+                // Without an endpoint there is no route to build, but the other routes are still checked.
+                if (!TryResolveEndpoint(resourceWithEndpoints, annotation.Options.EndpointName, errors, out var endpoint))
+                {
+                    continue;
+                }
 
                 if (annotation.Options.BackendTls is { } backendTls)
                 {
-                    ValidateBackendTls(annotation.Traefik, resource, routerName, endpoint, backendTls, isPublishMode);
+                    ValidateBackendTls(annotation.Traefik, resource, routerName, endpoint, backendTls, isPublishMode, errors);
                 }
 
-                var middlewares = GetMiddlewares(resource, routerName, annotation, resourceMiddlewares);
                 var route = new TraefikRoute(annotation.Traefik, resourceWithEndpoints, routerName, endpoint, annotation.Options, middlewares);
 
                 annotation.Traefik.Routes.Add(route);
@@ -187,8 +205,19 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
             }
         }
 
-        ApplyTransportRoutes(model, isPublishMode, publishesToDockerCompose);
-        SetErrorPageServices(model);
+        ApplyTransportRoutes(model, isPublishMode, publishesToDockerCompose, errors);
+        SetErrorPageServices(model, errors);
+
+        if (publishesToDockerCompose)
+        {
+            foreach (var traefik in model.Resources.OfType<TraefikResource>().Where(t => t.PublishExternal is not null && t.EntryPointMiddlewares.Count > 0))
+            {
+                errors.Add($"Traefik resource '{traefik.Name}' is published as external, so its entry-point middlewares can't be deployed. Configure them on the external Traefik instead.");
+            }
+        }
+
+        // Before anything that depends on a complete, valid configuration.
+        errors.ThrowIfAny();
 
         // After the routes: whether Traefik needs a file of its own depends on them (see HasPublishFileConfiguration).
         if (publishesToDockerCompose)
@@ -207,7 +236,7 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
     /// The provider redirects the browser back to <c>/oauth2/callback</c> on the host the user first requested, so that
     /// path must reach oauth2-proxy rather than the protected backend, and without passing through the middleware.
     /// </remarks>
-    private static void AddSignInRoutes(DistributedApplicationModel model, bool isPublishMode)
+    private static void AddSignInRoutes(DistributedApplicationModel model, bool isPublishMode, TraefikValidationErrors errors)
     {
         foreach (var resource in model.Resources)
         {
@@ -241,7 +270,8 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
                 {
                     if (annotation.Options.Host is not { } host)
                     {
-                        throw new InvalidOperationException($"A Traefik route of resource '{resource.Name}' uses the oauth2-proxy middleware '{middleware.Name}', but has no host. The sign-in callback needs one.");
+                        errors.Add($"A Traefik route of resource '{resource.Name}' uses the oauth2-proxy middleware '{middleware.Name}', but has no host. The sign-in callback needs one.");
+                        continue;
                     }
 
                     AddSignInRoute(middleware, annotation.Traefik, host, annotation.Options, isPublishMode);
@@ -310,11 +340,7 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
 
     private static void ApplyPublishFileConfiguration(TraefikResource traefik)
     {
-        if (traefik.PublishExternal is not null && traefik.EntryPointMiddlewares.Count > 0)
-        {
-            throw new InvalidOperationException($"Traefik resource '{traefik.Name}' is published as external, so its entry-point middlewares can't be deployed. Configure them on the external Traefik instead.");
-        }
-
+        // ApplyRoutes has rejected entry-point middlewares on an external Traefik.
         if (!traefik.HasPublishFileConfiguration)
         {
             return;
@@ -356,108 +382,109 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
         return model.Resources.OfType<IComputeEnvironmentResource>().All(e => e is DockerComposeEnvironmentResource);
     }
 
-    private static IResourceWithEndpoints GetRoutedResource(IResource resource)
-    {
-        if (resource is not IResourceWithEndpoints resourceWithEndpoints)
-        {
-            throw new InvalidOperationException($"Resource '{resource.Name}' is routed through Traefik but has no endpoints.");
-        }
+    private static ValidationResult? ValidateRoutedResource(IResource resource) =>
+        resource is IResourceWithEndpoints
+            ? ValidationResult.Success
+            : new($"Resource '{resource.Name}' is routed through Traefik but has no endpoints.");
 
-        return resourceWithEndpoints;
-    }
+    private static ValidationResult? ValidateRouterName(IResource resource, string routerName) =>
+        TraefikNames.IsValidName(routerName)
+            ? ValidationResult.Success
+            : new($"The Traefik router name '{routerName}' of resource '{resource.Name}' is invalid. Use letters, digits, '-' and '_' only.");
 
-    private static void ThrowIfInvalidRouterName(IResource resource, string routerName)
-    {
-        if (!TraefikNames.IsValidName(routerName))
-        {
-            throw new InvalidOperationException($"The Traefik router name '{routerName}' of resource '{resource.Name}' is invalid. Use letters, digits, '-' and '_' only.");
-        }
-    }
+    private static ValidationResult? ValidateCertResolver(TraefikResource traefik, IResource resource, string routerName, string certResolver, string kind) =>
+        traefik.FindAcmeResolver(certResolver) is not null
+            ? ValidationResult.Success
+            : new($"The Traefik {kind} route '{routerName}' of resource '{resource.Name}' uses the certificate resolver '{certResolver}', which '{traefik.Name}' doesn't have. Add it with WithLetsEncrypt.");
 
-    private static void ValidateCertResolver(TraefikResource traefik, IResource resource, string routerName, string certResolver, string kind)
-    {
-        if (traefik.FindAcmeResolver(certResolver) is null)
-        {
-            throw new InvalidOperationException($"The Traefik {kind} route '{routerName}' of resource '{resource.Name}' uses the certificate resolver '{certResolver}', which '{traefik.Name}' doesn't have. Add it with WithLetsEncrypt.");
-        }
-    }
-
-    private static void ValidateEntryPoint(TraefikResource traefik, IResource resource, string routerName, string entryPoint, string kind, bool isUdp)
+    private static ValidationResult? ValidateEntryPoint(TraefikResource traefik, IResource resource, string routerName, string entryPoint, string kind, bool isUdp)
     {
         if (!traefik.HasEntryPoint(entryPoint))
         {
-            throw new InvalidOperationException($"The Traefik {kind} route '{routerName}' of resource '{resource.Name}' uses the entry point '{entryPoint}', which '{traefik.Name}' doesn't have. Add it with WithEntryPoint, or WithLetsEncrypt for '{TraefikResource.WebSecureEntryPointName}'.");
+            return new($"The Traefik {kind} route '{routerName}' of resource '{resource.Name}' uses the entry point '{entryPoint}', which '{traefik.Name}' doesn't have. Add it with WithEntryPoint, or WithLetsEncrypt for '{TraefikResource.WebSecureEntryPointName}'.");
         }
 
         if (isUdp != traefik.CustomEntryPoints.Any(e => e.Name == entryPoint && e.IsUdp))
         {
-            throw new InvalidOperationException(isUdp
+            return new(isUdp
                 ? $"The Traefik UDP route '{routerName}' of resource '{resource.Name}' needs a UDP entry point, but '{entryPoint}' listens for TCP. Add one with WithEntryPoint(name, targetPort, scheme: \"udp\")."
                 : $"The Traefik {kind} route '{routerName}' of resource '{resource.Name}' needs a TCP entry point, but '{entryPoint}' listens for UDP.");
         }
+
+        return ValidationResult.Success;
     }
 
-    private static void ValidateBackendTls(TraefikResource traefik, IResource resource, string routerName, EndpointReference endpoint, TraefikBackendTlsOptions backendTls, bool isPublishMode)
+    private static void ValidateBackendTls(TraefikResource traefik, IResource resource, string routerName, EndpointReference endpoint, TraefikBackendTlsOptions backendTls, bool isPublishMode, TraefikValidationErrors errors)
     {
         // Traefik only uses a transport's TLS settings for an `https` server, so they would be ignored silently.
         if (!string.Equals(endpoint.EndpointAnnotation.UriScheme, "https", StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException($"The Traefik route '{routerName}' of resource '{resource.Name}' sets {nameof(TraefikRouteOptions.BackendTls)}, but its endpoint '{endpoint.EndpointName}' isn't HTTPS.");
+            errors.Add($"The Traefik route '{routerName}' of resource '{resource.Name}' sets {nameof(TraefikRouteOptions.BackendTls)}, but its endpoint '{endpoint.EndpointName}' isn't HTTPS.");
         }
 
         foreach (var authority in backendTls.RootCertificateAuthorities)
         {
             if (TraefikCertificateAuthorities.Validate(authority) is { } result)
             {
-                throw new InvalidOperationException($"A certificate authority of the Traefik route '{routerName}' of resource '{resource.Name}' {result.ErrorMessage}");
+                errors.Add($"A certificate authority of the Traefik route '{routerName}' of resource '{resource.Name}' {result.ErrorMessage}");
             }
         }
 
         // Docker labels can't define a transport, and an external Traefik reads no file from this application.
         if (isPublishMode && traefik.PublishExternal is not null)
         {
-            throw new InvalidOperationException($"The Traefik route '{routerName}' of resource '{resource.Name}' sets {nameof(TraefikRouteOptions.BackendTls)}, which can't be deployed to the external Traefik of '{traefik.Name}'. Configure a serversTransport on the external Traefik instead, for example its static serversTransport.rootCAs.");
+            errors.Add($"The Traefik route '{routerName}' of resource '{resource.Name}' sets {nameof(TraefikRouteOptions.BackendTls)}, which can't be deployed to the external Traefik of '{traefik.Name}'. Configure a serversTransport on the external Traefik instead, for example its static serversTransport.rootCAs.");
         }
     }
 
-    private static EndpointReference ResolveEndpoint(IResourceWithEndpoints resource, string? endpointName)
+    private static bool TryResolveEndpoint(IResourceWithEndpoints resource, string? endpointName, TraefikValidationErrors errors, out EndpointReference endpoint)
     {
+        endpoint = null!;
+
         if (endpointName is not null)
         {
-            var endpoint = resource.GetEndpoint(endpointName);
+            endpoint = resource.GetEndpoint(endpointName);
             if (!endpoint.Exists)
             {
-                throw new InvalidOperationException($"Resource '{resource.Name}' has no endpoint named '{endpointName}' to route Traefik traffic to.");
+                errors.Add($"Resource '{resource.Name}' has no endpoint named '{endpointName}' to route Traefik traffic to.");
+                return false;
             }
 
-            return endpoint;
+            return true;
         }
 
         var http = resource.GetEndpoint("http");
         if (http.Exists)
         {
-            return http;
+            endpoint = http;
+            return true;
         }
 
         var httpEndpoints = resource.Annotations.OfType<EndpointAnnotation>()
             .Where(e => e.UriScheme is "http" or "https")
             .ToList();
 
-        return httpEndpoints.Count switch
+        switch (httpEndpoints.Count)
         {
-            1 => resource.GetEndpoint(httpEndpoints[0].Name),
-            0 => throw new InvalidOperationException($"Resource '{resource.Name}' has no HTTP endpoint to route Traefik traffic to."),
-            _ => throw new InvalidOperationException($"Resource '{resource.Name}' has several HTTP endpoints and none is named 'http'. Set {nameof(TraefikRouteOptions)}.{nameof(TraefikRouteOptions.EndpointName)} to choose one."),
-        };
+            case 1:
+                endpoint = resource.GetEndpoint(httpEndpoints[0].Name);
+                return true;
+            case 0:
+                errors.Add($"Resource '{resource.Name}' has no HTTP endpoint to route Traefik traffic to.");
+                return false;
+            default:
+                errors.Add($"Resource '{resource.Name}' has several HTTP endpoints and none is named 'http'. Set {nameof(TraefikRouteOptions)}.{nameof(TraefikRouteOptions.EndpointName)} to choose one.");
+                return false;
+        }
     }
 
-    private static List<TraefikMiddlewareResource> GetMiddlewares(IResource resource, string routerName, TraefikRouteAnnotation annotation, List<TraefikMiddlewareResource> resourceMiddlewares)
+    private static List<TraefikMiddlewareResource> GetMiddlewares(IResource resource, string routerName, TraefikRouteAnnotation annotation, List<TraefikMiddlewareResource> resourceMiddlewares, TraefikValidationErrors errors)
     {
         foreach (var middleware in annotation.Options.Middlewares)
         {
             if (middleware.Parent != annotation.Traefik)
             {
-                throw new InvalidOperationException($"The Traefik route '{routerName}' of resource '{resource.Name}' goes through '{annotation.Traefik.Name}', but its middleware '{middleware.Name}' belongs to '{middleware.Parent.Name}'.");
+                errors.Add($"The Traefik route '{routerName}' of resource '{resource.Name}' goes through '{annotation.Traefik.Name}', but its middleware '{middleware.Name}' belongs to '{middleware.Parent.Name}'.");
             }
         }
 
@@ -477,7 +504,8 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
             var name = $"{routerName}-strip";
             if (annotation.Traefik.Middlewares.Any(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)))
             {
-                throw new InvalidOperationException($"The Traefik route '{routerName}' of resource '{resource.Name}' strips its path prefix with a middleware named '{name}', but '{annotation.Traefik.Name}' already has a middleware with that name.");
+                errors.Add($"The Traefik route '{routerName}' of resource '{resource.Name}' strips its path prefix with a middleware named '{name}', but '{annotation.Traefik.Name}' already has a middleware with that name.");
+                return middlewares;
             }
 
             var strip = new TraefikMiddlewareResource(name, TraefikMiddlewareTypesExtensions.StripPrefixType, annotation.Traefik);
@@ -566,7 +594,7 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
     /// <summary>
     /// Resolves the TCP and UDP routes, like <see cref="ApplyRoutes"/> does for HTTP routes.
     /// </summary>
-    private static void ApplyTransportRoutes(DistributedApplicationModel model, bool isPublishMode, bool publishesToDockerCompose)
+    private static void ApplyTransportRoutes(DistributedApplicationModel model, bool isPublishMode, bool publishesToDockerCompose, TraefikValidationErrors errors)
     {
         // TCP and UDP routers live in their own namespaces in Traefik (`tcp.routers`, `udp.routers`), so a name only has
         // to be unique within its protocol. The key `tcp.api` maps to the environment name TCP_API, like the variables
@@ -583,7 +611,12 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
                 continue;
             }
 
-            var resourceWithEndpoints = GetRoutedResource(resource);
+            if (!errors.Add(ValidateRoutedResource(resource)))
+            {
+                continue;
+            }
+
+            var resourceWithEndpoints = (IResourceWithEndpoints)resource;
             var deploysToDockerCompose = publishesToDockerCompose && DeploysToDockerCompose(model, resource);
             var counts = new Dictionary<string, int>(StringComparer.Ordinal);
             var routes = new List<TraefikTransportRoute>(annotations.Count);
@@ -602,26 +635,29 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
                 var index = counts[protocol] = counts.GetValueOrDefault(protocol) + 1;
                 routerName ??= index == 1 ? resource.Name : $"{resource.Name}-{index}";
 
-                ThrowIfInvalidRouterName(resource, routerName);
+                errors.Add(ValidateRouterName(resource, routerName));
 
                 if (!routerNames.TryAdd($"{protocol}.{routerName}", (resource, routerName)))
                 {
                     var existing = routerNames[$"{protocol}.{routerName}"];
-                    throw new InvalidOperationException($"The Traefik {protocol.ToUpperInvariant()} router name '{routerName}' of resource '{resource.Name}' clashes with '{existing.Name}' of '{existing.Owner.Name}'. Set {nameof(TraefikTcpRouteOptions)}.{nameof(TraefikTcpRouteOptions.RouterName)} to make it unique.");
+                    errors.Add($"The Traefik {protocol.ToUpperInvariant()} router name '{routerName}' of resource '{resource.Name}' clashes with '{existing.Name}' of '{existing.Owner.Name}'. Set {nameof(TraefikTcpRouteOptions)}.{nameof(TraefikTcpRouteOptions.RouterName)} to make it unique.");
                 }
 
                 // An external Traefik's entry points and resolvers aren't known when published.
                 if (!isPublishMode || traefik.PublishExternal is null)
                 {
-                    ValidateEntryPoint(traefik, resource, routerName, entryPoint, protocol.ToUpperInvariant(), isUdp: tcp is null);
+                    errors.Add(ValidateEntryPoint(traefik, resource, routerName, entryPoint, protocol.ToUpperInvariant(), isUdp: tcp is null));
 
                     if (tcp?.CertResolver is { } certResolver)
                     {
-                        ValidateCertResolver(traefik, resource, routerName, certResolver, "TCP");
+                        errors.Add(ValidateCertResolver(traefik, resource, routerName, certResolver, "TCP"));
                     }
                 }
 
-                var endpoint = ResolveTransportEndpoint(resourceWithEndpoints, endpointName, protocol);
+                if (!TryResolveTransportEndpoint(resourceWithEndpoints, endpointName, protocol, errors, out var endpoint))
+                {
+                    continue;
+                }
                 var route = new TraefikTransportRoute(traefik, resourceWithEndpoints, routerName, endpoint, entryPoint, tcp);
 
                 traefik.TransportRoutes.Add(route);
@@ -653,15 +689,20 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
         }
     }
 
-    private static EndpointReference ResolveTransportEndpoint(IResourceWithEndpoints resource, string? endpointName, string protocol)
+    private static bool TryResolveTransportEndpoint(IResourceWithEndpoints resource, string? endpointName, string protocol, TraefikValidationErrors errors, out EndpointReference endpoint)
     {
+        endpoint = null!;
         var endpoints = resource.Annotations.OfType<EndpointAnnotation>().ToList();
-        EndpointAnnotation annotation;
+        EndpointAnnotation? annotation;
 
         if (endpointName is not null)
         {
-            annotation = endpoints.FirstOrDefault(e => StringComparer.OrdinalIgnoreCase.Equals(e.Name, endpointName))
-                ?? throw new InvalidOperationException($"Resource '{resource.Name}' has no endpoint named '{endpointName}' to route Traefik traffic to.");
+            annotation = endpoints.FirstOrDefault(e => StringComparer.OrdinalIgnoreCase.Equals(e.Name, endpointName));
+            if (annotation is null)
+            {
+                errors.Add($"Resource '{resource.Name}' has no endpoint named '{endpointName}' to route Traefik traffic to.");
+                return false;
+            }
         }
         else if (endpoints.FirstOrDefault(e => StringComparer.OrdinalIgnoreCase.Equals(e.Name, protocol)) is { } named)
         {
@@ -674,20 +715,23 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
         else
         {
             var found = endpoints.Count == 0 ? "no endpoints" : $"several endpoints and none is named '{protocol}'";
-            throw new InvalidOperationException($"Resource '{resource.Name}' has {found}. Set the endpoint name of its Traefik {protocol.ToUpperInvariant()} route.");
+            errors.Add($"Resource '{resource.Name}' has {found}. Set the endpoint name of its Traefik {protocol.ToUpperInvariant()} route.");
+            return false;
         }
 
         // A TCP route can target any TCP endpoint, including an HTTP one, but datagrams can only go to a UDP port.
         var expected = protocol == TraefikTransportRoute.UdpProtocol ? ProtocolType.Udp : ProtocolType.Tcp;
         if (annotation.Protocol != expected)
         {
-            throw new InvalidOperationException($"The endpoint '{annotation.Name}' of resource '{resource.Name}' uses {annotation.Protocol}, so it can't receive a Traefik {protocol.ToUpperInvariant()} route.");
+            errors.Add($"The endpoint '{annotation.Name}' of resource '{resource.Name}' uses {annotation.Protocol}, so it can't receive a Traefik {protocol.ToUpperInvariant()} route.");
+            return false;
         }
 
-        return resource.GetEndpoint(annotation.Name);
+        endpoint = resource.GetEndpoint(annotation.Name);
+        return true;
     }
 
-    private static void SetErrorPageServices(DistributedApplicationModel model)
+    private static void SetErrorPageServices(DistributedApplicationModel model, TraefikValidationErrors errors)
     {
         foreach (var middleware in model.Resources.OfType<TraefikMiddlewareResource>())
         {
@@ -697,10 +741,15 @@ internal sealed class TraefikRoutingSubscriber : IDistributedApplicationEventing
             }
 
             // The service of a route has the router's name. The first route of the resource is used.
-            var route = middleware.Parent.Routes.FirstOrDefault(r => r.Resource == errorPages)
-                ?? throw new InvalidOperationException($"The Traefik middleware '{middleware.Name}' serves error pages from '{errorPages.Name}', which has no route through '{middleware.Parent.Name}'. Call WithTraefikRoute on it.");
-
-            middleware.Options.Set("service", route.RouterName);
+            if (middleware.Parent.Routes.FirstOrDefault(r => r.Resource == errorPages) is { } route)
+            {
+                middleware.Options.Set("service", route.RouterName);
+            }
+            else if (!errorPages.Annotations.OfType<TraefikRouteAnnotation>().Any(a => a.Traefik == middleware.Parent))
+            {
+                // A route that is declared but couldn't be built has already been reported.
+                errors.Add($"The Traefik middleware '{middleware.Name}' serves error pages from '{errorPages.Name}', which has no route through '{middleware.Parent.Name}'. Call WithTraefikRoute on it.");
+            }
         }
     }
 
